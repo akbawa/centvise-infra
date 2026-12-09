@@ -16,8 +16,8 @@ DOCKER_CONFIG_DIR=""
 usage() {
   cat <<EOF
 Usage:
-  $(basename "$0") --env <prod|stag>
-  $(basename "$0") <prod|stag>
+  $(basename "$0") --env <prod|stag|sandbox>
+  $(basename "$0") <prod|stag|sandbox>
 
 Pulls the configured moving tags from GHCR and force-recreates both services.
 Registry credentials are read from environments/<env>/docker.env.
@@ -101,7 +101,7 @@ while [[ $# -gt 0 ]]; do
       ENV_NAME="$2"
       shift 2
       ;;
-    prod|stag)
+    prod|stag|sandbox)
       [[ -z "$ENV_NAME" ]] || error "Environment supplied more than once"
       ENV_NAME="$1"
       shift
@@ -111,7 +111,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$ENV_NAME" == "prod" || "$ENV_NAME" == "stag" ]] || error "Environment must be 'prod' or 'stag'."
+[[ "$ENV_NAME" == "prod" || "$ENV_NAME" == "stag" || "$ENV_NAME" == "sandbox" ]] || \
+  error "Environment must be 'prod', 'stag', or 'sandbox'."
 
 ENV_DIR="$INFRA_DIR/environments/$ENV_NAME"
 DOCKER_ENV_FILE="$ENV_DIR/docker.env"

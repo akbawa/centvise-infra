@@ -7,12 +7,13 @@ backend. MongoDB runs directly on the VPS and is not included in Compose.
 
 - `stag` deploys the `staging-latest` backend and frontend image tags.
 - `prod` deploys the `latest` backend and frontend image tags.
+- `sandbox` deploys the `sandbox-latest` backend and frontend image tags.
 - A deployment always checks GHCR, pulls both tags, and force-recreates both
   containers from the pulled images.
 - No release file, version argument, or application source checkout is needed
   on the VPS.
 
-The two environments use independent Compose project names, ports, networks,
+The environments use independent Compose project names, ports, networks,
 configuration files, and persistent file roots.
 
 ## VPS layout
@@ -21,6 +22,7 @@ configuration files, and persistent file roots.
 /opt/centvise-manager/                 # non-Git manager root
 ├── data/                              # persistent data; never in Git
 │   ├── stag/backend-files/
+│   ├── sandbox/backend-files/
 │   └── prod/backend-files/
 └── infra/                             # the only Git repository
     ├── docker/
@@ -49,18 +51,21 @@ Create the environment files from the example if they are not already present:
 cp -R environments/example environments/stag
 # Or, for production:
 cp -R environments/example environments/prod
+# Or, for sandbox:
+cp -R environments/example environments/sandbox
 ```
 
 Edit `environments/<env>/docker.env`:
 
-- Set `ENV_NAME` to exactly `stag` or `prod`.
+- Set `ENV_NAME` to exactly `stag`, `prod`, or `sandbox`.
 - Set `PROJECT_ROOT` to the absolute manager directory on the VPS, such as
   `/opt/centvise-manager`. It points to the parent of `infra/` and `data/`.
 - Set unused host ports and a non-conflicting private Docker subnet.
 - Set `BACKEND_UID` and `BACKEND_GID` to the numeric identity that owns the
   persistent files. The application containers still run as non-root.
 - Set the GHCR username and `GHCR_PULL_TOKEN`.
-- Use `staging-latest` tags for `stag` and `latest` tags for `prod`.
+- Set both `BACKEND_IMAGE_TAG` and `FRONTEND_IMAGE_TAG` to `staging-latest`
+  for `stag`, `latest` for `prod`, or `sandbox-latest` for `sandbox`.
 
 `GHCR_PULL_TOKEN` must be a GitHub container-registry token or PAT allowed to
 read the private packages (`read:packages`). An SSH deploy key cannot
@@ -85,11 +90,19 @@ Use `host.docker.internal` in `MONGO_URI`. Compose maps that name to the Docker
 host on Linux. MongoDB must listen on an interface reachable from the Docker
 network; restrict it with the VPS firewall and a least-privilege MongoDB user.
 
+For sandbox, use a dedicated MongoDB database and user, sandbox application
+credentials, and the sandbox HTTPS origin for `CLIENT_URL` and
+`WHITELISTED_DOMAIN`. Point the HTTPS reverse proxy at the sandbox frontend's
+host binding. With the frontend's `/api` gateway, register the sandbox URL
+ending in `/api/auth/google/gmail/callback` in Google and set
+`GMAIL_OAUTH_REDIRECT_URI` to the same URL.
+
 Protect both files because they contain credentials:
 
 ```bash
 chmod 600 environments/stag/docker.env environments/stag/backend.env
 chmod 600 environments/prod/docker.env environments/prod/backend.env
+chmod 600 environments/sandbox/docker.env environments/sandbox/backend.env
 ```
 
 Real environment `.env` files are ignored by the infrastructure repository.
@@ -106,6 +119,7 @@ Images must already exist in GHCR under the repositories configured in
 ```bash
 ./scripts/deploy-ghcr.sh --env stag
 ./scripts/deploy-ghcr.sh --env prod
+./scripts/deploy-ghcr.sh --env sandbox
 ```
 
 The positional form is also supported:
@@ -116,9 +130,9 @@ The positional form is also supported:
 
 For every run, the script:
 
-1. Accepts only `stag` or `prod`.
+1. Accepts `stag`, `prod`, or `sandbox`.
 2. Reads the pull-only GHCR token from that environment's `docker.env`.
-3. Validates Compose and prepares the persistent child directories.
+3. Checks ownership of the persistent storage root and validates Compose.
 4. Runs `docker compose pull --policy always` for both images.
 5. Force-recreates the backend, waits for health, then force-recreates the
    frontend and waits for health.
@@ -129,15 +143,22 @@ always checks the registry tag before deployment. Force recreation ensures the
 running containers use the resolved image even when the moving tag name did
 not change.
 
-The React API URL is compiled into the frontend image. The staging workflow
-must build it with the staging `REACT_APP_BASE_URL`; the production workflow
-must build `latest` with the production URL.
+The React API URL is compiled into the frontend image with each environment's
+`REACT_APP_BASE_URL`. Use
+`REACT_APP_BASE_URL=/api` for sandbox to route API traffic through the
+frontend container. Set any sandbox Google and Firebase build variables in
+the application's GitHub Actions `sandbox` environment.
 
 ## Image publication
 
 The application repository's staging GitHub Actions workflow publishes
 separate backend and frontend images with `staging-latest`. Both Dockerfiles
 run the application as non-root users.
+
+The application's `build-sandbox-images.yaml` workflow builds from the
+`sandbox` branch and publishes both images with `sandbox-latest` and
+`sandbox-<commit-sha>`. The first sandbox deployment requires both
+`sandbox-latest` images to exist in GHCR.
 
 Production deployment expects the same repositories to contain a `latest`
 tag built with production frontend variables. Do not run the production
@@ -150,6 +171,7 @@ For a manager installed at `/opt/centvise-manager`, files live at:
 ```text
 /opt/centvise-manager/data/stag/backend-files/
 /opt/centvise-manager/data/prod/backend-files/
+/opt/centvise-manager/data/sandbox/backend-files/
 ```
 
 Each environment directory is mounted once at `/var/lib/centvise` inside its
@@ -160,6 +182,14 @@ environment's `docker.env`. If necessary, prepare it once as an administrator:
 sudo mkdir -p /opt/centvise-manager/data/stag/backend-files
 sudo chown -R 10001:10001 /opt/centvise-manager/data/stag/backend-files
 sudo chmod 700 /opt/centvise-manager/data/stag/backend-files
+```
+
+For sandbox with the example UID and GID:
+
+```bash
+sudo mkdir -p /opt/centvise-manager/data/sandbox/backend-files
+sudo chown 10001:10001 /opt/centvise-manager/data/sandbox/backend-files
+sudo chmod 700 /opt/centvise-manager/data/sandbox/backend-files
 ```
 
 The backend creates its required child directories as UID/GID `10001:10001`.
@@ -196,6 +226,7 @@ Use this only to restart the currently deployed images:
 ./scripts/restart-services.sh --env stag --backend
 ./scripts/restart-services.sh --env stag --frontend
 ./scripts/restart-services.sh --env stag --all
+./scripts/restart-services.sh --env sandbox --all
 ```
 
 After changing Compose or environment settings, recreate the current

@@ -13,7 +13,7 @@ FORCE_RECREATE=false
 usage() {
   cat <<EOF
 Usage:
-  $(basename "$0") --env <name> (--backend | --frontend | --all) [--force-recreate]
+  $(basename "$0") --env <prod|stag|sandbox> (--backend | --frontend | --all) [--force-recreate]
 EOF
 }
 
@@ -55,7 +55,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$ENV_NAME" == "prod" || "$ENV_NAME" == "stag" ]] || error "Environment must be 'prod' or 'stag'."
+[[ "$ENV_NAME" == "prod" || "$ENV_NAME" == "stag" || "$ENV_NAME" == "sandbox" ]] || \
+  error "Environment must be 'prod', 'stag', or 'sandbox'."
 $RESTART_BACKEND || $RESTART_FRONTEND || error "Pass --backend, --frontend, or --all."
 
 ENV_DIR="$INFRA_DIR/environments/$ENV_NAME"
