@@ -1,13 +1,15 @@
 # Centvise Manager Infrastructure
 
 Docker Compose deployment configuration for the `centvise-app` frontend and
-backend. MongoDB runs directly on the VPS and is not included in Compose.
+backend. The non-production deployment is enabled for `sandbox` and uses
+PostgreSQL 18.7 in Compose under rootless Docker. Existing staging and
+production deployments use MongoDB on the VPS.
 
 ## Deployment model
 
-- `stag` deploys the `staging-latest` backend and frontend image tags.
-- `prod` deploys the `latest` backend and frontend image tags.
-- `sandbox` deploys the `sandbox-latest` backend and frontend image tags.
+- `scripts/deploy-nonprod.sh --env sandbox` uses `docker/compose.nonprod.yml`.
+- `scripts/deploy-ghcr.sh` and `docker/docker-compose.yml` serve the existing
+  MongoDB deployments during the transition.
 - A deployment always checks GHCR, pulls both tags, and force-recreates both
   containers from the pulled images.
 - No release file, version argument, or application source checkout is needed
@@ -30,7 +32,7 @@ configuration files, and persistent file roots.
     └── scripts/
 ```
 
-All commands in this document run from `/opt/centvise-manager/infra`.
+Run the commands from the Manager `infra` directory for the environment.
 
 `docker.env` contains only values consumed by Docker Compose or the deployment
 script; it is not passed into the application container. `backend.env` contains
@@ -39,25 +41,23 @@ Optional debug flags, migration switches, Firebase migration settings, contact
 email overrides, and Google Cloud Storage credentials are intentionally omitted.
 
 The backend resolves runtime-generated files below
-`CENTVISE_STORAGE_ROOT=/var/lib/centvise`. MongoDB holds relative logical
+`CENTVISE_STORAGE_ROOT=/var/lib/centvise`. The database holds relative logical
 paths, so the VPS source directory can move later without rewriting database
 records.
 
-## Configure an environment on the VPS
+## Configure the existing MongoDB deployments
 
-Create the environment files from the example if they are not already present:
+For staging or production, create the environment files from the example:
 
 ```bash
 cp -R environments/example environments/stag
 # Or, for production:
 cp -R environments/example environments/prod
-# Or, for sandbox:
-cp -R environments/example environments/sandbox
 ```
 
 Edit `environments/<env>/docker.env`:
 
-- Set `ENV_NAME` to exactly `stag`, `prod`, or `sandbox`.
+- Set `ENV_NAME` to `stag` or `prod`.
 - Set `PROJECT_ROOT` to the absolute manager directory on the VPS, such as
   `/opt/centvise-manager`. It points to the parent of `infra/` and `data/`.
 - Set unused host ports and a non-conflicting private Docker subnet.
@@ -65,7 +65,7 @@ Edit `environments/<env>/docker.env`:
   persistent files. The application containers still run as non-root.
 - Set the GHCR username and `GHCR_PULL_TOKEN`.
 - Set both `BACKEND_IMAGE_TAG` and `FRONTEND_IMAGE_TAG` to `staging-latest`
-  for `stag`, `latest` for `prod`, or `sandbox-latest` for `sandbox`.
+  for `stag` or `latest` for `prod`.
 
 `GHCR_PULL_TOKEN` must be a GitHub container-registry token or PAT allowed to
 read the private packages (`read:packages`). An SSH deploy key cannot
@@ -90,19 +90,11 @@ Use `host.docker.internal` in `MONGO_URI`. Compose maps that name to the Docker
 host on Linux. MongoDB must listen on an interface reachable from the Docker
 network; restrict it with the VPS firewall and a least-privilege MongoDB user.
 
-For sandbox, use a dedicated MongoDB database and user, sandbox application
-credentials, and the sandbox HTTPS origin for `CLIENT_URL` and
-`WHITELISTED_DOMAIN`. Point the HTTPS reverse proxy at the sandbox frontend's
-host binding. With the frontend's `/api` gateway, register the sandbox URL
-ending in `/api/auth/google/gmail/callback` in Google and set
-`GMAIL_OAUTH_REDIRECT_URI` to the same URL.
-
 Protect both files because they contain credentials:
 
 ```bash
 chmod 600 environments/stag/docker.env environments/stag/backend.env
 chmod 600 environments/prod/docker.env environments/prod/backend.env
-chmod 600 environments/sandbox/docker.env environments/sandbox/backend.env
 ```
 
 Real environment `.env` files are ignored by the infrastructure repository.
@@ -110,6 +102,73 @@ The `data/` directory is outside that repository and must never be initialized
 as a Git repository or committed.
 The GHCR pull token is used by the deployment script only; it is not injected
 into either application container.
+
+## Configure a non-production environment on the VPS
+
+Install a separate Manager checkout under `centvise-nonprod`, for example
+`/home/centvise-nonprod/centvise-manager/infra`. Use Docker Compose v2 with
+`up --wait` support. Set up the account's [rootless Docker daemon](https://docs.docker.com/engine/security/rootless/)
+with its own subordinate UID/GID ranges and enable lingering so its daemon can
+start at boot. As `centvise-nonprod`, enable the Docker user service.
+
+From that checkout, create the sandbox configuration if it doesn't already
+exist:
+
+```bash
+cp -R environments/nonprod-example environments/sandbox
+chmod 600 environments/sandbox/*.env
+```
+
+In `environments/sandbox/docker.env`, set `FRONTEND_HOST_PORT` to an unused
+port and set the GHCR pull credentials and image repositories. Use matching
+backend and frontend tags from a build that includes PostgreSQL, such as the
+two `sandbox-<commit-sha>` images for the first sandbox deployment.
+
+The `backend.env` example already includes these database and storage settings:
+
+```dotenv
+DATABASE_ENGINE=postgres
+PGHOST=db
+PGPORT=5432
+PGDATABASE=centvise
+PGUSER=centvise
+PGPASSWORD=<sandbox app password>
+PGSSL=false
+CENTVISE_STORAGE_ROOT=/var/lib/centvise
+```
+
+Keep `HOST=0.0.0.0` and `PORT=4000`. Fill in the environment's application
+secrets and Firebase settings. Set `CLIENT_URL` and `WHITELISTED_DOMAIN` to its
+HTTPS origin and register its `/api/auth/google/gmail/callback` URL in
+Google. Use that URL for `GMAIL_OAUTH_REDIRECT_URI`.
+
+Set `environments/<env>/postgres.env` with two independently generated
+passwords, using `openssl rand -hex 32` for each. Set `CENTVISE_DB_PASSWORD` to
+the app password used for `PGPASSWORD` and `POSTGRES_PASSWORD` to the admin
+password. Set mode `600` on all three `.env` files. The administrator
+credential belongs only to the database service. The first startup initializes
+the named volume and creates the non-superuser `centvise` database owner.
+After initialization, rotate role passwords in PostgreSQL and update the
+corresponding files together. Editing an env file alone does not rotate a role.
+
+Create `data/<env>/backend-files` beside the Manager `infra` directory. Set its
+owner on the host to the UID and GID that the rootless daemon maps to container
+`10001:10001`, and set mode `700`. With Docker's default rootless mapping,
+add `10000` to the account's subordinate range start in each of `/etc/subuid`
+and `/etc/subgid`. Keep the parent directories traversable by the daemon.
+The deploy script checks the mount from inside the backend before migrating.
+
+Run the non-production deploy to start PostgreSQL, wait for readiness, apply
+pending TypeORM migrations from the pulled backend image, and start the app.
+The database uses an internal network shared with the backend and a separate
+named volume at `/var/lib/postgresql`. The HTTPS proxy should target the
+frontend at `127.0.0.1:<FRONTEND_HOST_PORT>`.
+
+Before switching the existing proxy, confirm `/api/health` returns HTTP 200,
+enter the 2026 CPP and EI rates, and verify a generated pay stub can be
+downloaded after the app containers are recreated. Back up PostgreSQL and the
+backend files together when taking a sandbox backup. Keep the old sandbox
+available until the new one passes these checks.
 
 ## Deploy
 
@@ -119,7 +178,13 @@ Images must already exist in GHCR under the repositories configured in
 ```bash
 ./scripts/deploy-ghcr.sh --env stag
 ./scripts/deploy-ghcr.sh --env prod
-./scripts/deploy-ghcr.sh --env sandbox
+```
+
+For an environment configured for rootless PostgreSQL, deploy as
+`centvise-nonprod`:
+
+```bash
+./scripts/deploy-nonprod.sh --env sandbox
 ```
 
 The positional form is also supported:
@@ -128,11 +193,11 @@ The positional form is also supported:
 ./scripts/deploy-ghcr.sh stag
 ```
 
-For every run, the script:
+For a MongoDB deployment, `deploy-ghcr.sh`:
 
 1. Accepts `stag`, `prod`, or `sandbox`.
 2. Reads the pull-only GHCR token from that environment's `docker.env`.
-3. Checks ownership of the persistent storage root and validates Compose.
+3. Validates Compose and checks access to the persistent storage root.
 4. Runs `docker compose pull --policy always` for both images.
 5. Force-recreates the backend, waits for health, then force-recreates the
    frontend and waits for health.
@@ -157,8 +222,8 @@ run the application as non-root users.
 
 The application's `build-sandbox-images.yaml` workflow builds from the
 `sandbox` branch and publishes both images with `sandbox-latest` and
-`sandbox-<commit-sha>`. The first sandbox deployment requires both
-`sandbox-latest` images to exist in GHCR.
+`sandbox-<commit-sha>`. Verify both images for the chosen PostgreSQL-capable
+commit exist in GHCR before deploying sandbox.
 
 Production deployment expects the same repositories to contain a `latest`
 tag built with production frontend variables. Do not run the production
@@ -175,21 +240,14 @@ For a manager installed at `/opt/centvise-manager`, files live at:
 ```
 
 Each environment directory is mounted once at `/var/lib/centvise` inside its
-backend container. Its owner must match `BACKEND_UID:BACKEND_GID` from that
-environment's `docker.env`. If necessary, prepare it once as an administrator:
+backend container. For staging and production, its owner must match
+`BACKEND_UID:BACKEND_GID` from that environment's `docker.env`. If necessary,
+prepare it once as an administrator:
 
 ```bash
 sudo mkdir -p /opt/centvise-manager/data/stag/backend-files
 sudo chown -R 10001:10001 /opt/centvise-manager/data/stag/backend-files
 sudo chmod 700 /opt/centvise-manager/data/stag/backend-files
-```
-
-For sandbox with the example UID and GID:
-
-```bash
-sudo mkdir -p /opt/centvise-manager/data/sandbox/backend-files
-sudo chown 10001:10001 /opt/centvise-manager/data/sandbox/backend-files
-sudo chmod 700 /opt/centvise-manager/data/sandbox/backend-files
 ```
 
 The backend creates its required child directories as UID/GID `10001:10001`.
@@ -226,7 +284,6 @@ Use this only to restart the currently deployed images:
 ./scripts/restart-services.sh --env stag --backend
 ./scripts/restart-services.sh --env stag --frontend
 ./scripts/restart-services.sh --env stag --all
-./scripts/restart-services.sh --env sandbox --all
 ```
 
 After changing Compose or environment settings, recreate the current
@@ -237,6 +294,15 @@ containers without pulling:
 ```
 
 To deploy newly published images, use `deploy-ghcr.sh`, not the restart script.
+
+For a non-production deployment, run Compose under `centvise-nonprod` against
+the same rootless socket and environment file used for deployment:
+
+```bash
+DOCKER_HOST="unix://${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.sock" \
+  DOCKER_CONTEXT= docker compose --env-file environments/sandbox/docker.env \
+  -f docker/compose.nonprod.yml restart --no-deps backend frontend
+```
 
 ## Useful commands
 
