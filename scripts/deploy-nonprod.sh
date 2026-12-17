@@ -19,6 +19,21 @@ case "${1:-}" in
 esac
 [[ "$environment" == sandbox ]] || error "Only sandbox is enabled for this deployment command."
 
+deploy_user=centvise-nonprod
+if [[ "$(id -un)" != "$deploy_user" ]]; then
+  exec sudo -H -u "$deploy_user" -- env -u XDG_RUNTIME_DIR \
+    bash "$INFRA_DIR/scripts/deploy-nonprod.sh" --env "$environment"
+fi
+
+# The API launcher reserves fd 3 for progress. Manual deploys keep their usual output.
+progress() {
+  if [[ "${CENTVISE_DEPLOY_PROGRESS:-}" == 1 ]]; then
+    # A disconnected status consumer must not interrupt a deployment.
+    (trap '' PIPE; printf 'STEP %s\n' "$*" >&3) 2>/dev/null || :
+  fi
+}
+
+progress preflight start "Validate sandbox configuration and Docker access"
 env_dir="$INFRA_DIR/environments/$environment"
 docker_env="$env_dir/docker.env"
 backend_env="$env_dir/backend.env"
@@ -62,14 +77,14 @@ postgres_password="$(read_setting "$postgres_env" POSTGRES_PASSWORD)"
   error "Match CENTVISE_DB_PASSWORD in postgres.env to PGPASSWORD in backend.env."
 unset app_password postgres_password
 
-[[ "$(id -un)" == centvise-nonprod ]] || error "Run this command as centvise-nonprod."
 runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 socket="$runtime_dir/docker.sock"
 [[ -d "$runtime_dir" && -O "$runtime_dir" && -S "$socket" && -O "$socket" ]] || \
   error "Rootless Docker socket unavailable or owned by another user: $socket"
 unset DOCKER_CONTEXT
+export XDG_RUNTIME_DIR="$runtime_dir"
 export DOCKER_HOST="unix://$socket"
-security_options="$(docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}')"
+security_options="$(docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}' 3>&-)"
 grep -Fxq 'name=rootless' <<< "$security_options" || error "The selected Docker daemon did not report rootless mode."
 
 # Only one deployment can migrate this environment at a time.
@@ -85,7 +100,7 @@ for key in BACKEND_IMAGE_REPOSITORY BACKEND_IMAGE_TAG FRONTEND_IMAGE_REPOSITORY 
 done
 dc() {
   docker compose --project-name "$PROJECT_NAME-$environment" --env-file "$docker_env" \
-    -f "$INFRA_DIR/docker/compose.nonprod.yml" "$@"
+    -f "$INFRA_DIR/docker/compose.nonprod.yml" "$@" 3>&-
 }
 
 docker_config_dir="$(mktemp -d /tmp/centvise-docker-config.XXXXXX)"
@@ -94,26 +109,41 @@ trap cleanup EXIT
 export DOCKER_CONFIG="$docker_config_dir"
 
 dc config --quiet
+progress preflight ok
+
+progress images start "Pull backend and frontend images"
 log "Pulling $environment app images"
-if ! printf '%s\n' "$pull_token" | docker login "$registry" -u "$registry_user" --password-stdin >/dev/null 2>&1; then
+if ! printf '%s\n' "$pull_token" | docker login "$registry" -u "$registry_user" --password-stdin >/dev/null 2>&1 3>&-; then
   error "Container registry login failed (output suppressed)."
 fi
 unset pull_token
 dc pull --policy always backend frontend
+progress images ok
 
+progress storage start "Check backend file storage"
 log "Checking the backend file mount"
 dc run --rm -T --no-deps --pull never backend sh -ec \
   'test -r /var/lib/centvise && test -w /var/lib/centvise && test -x /var/lib/centvise' || \
   error "The backend cannot access /var/lib/centvise. Check the bind mount and rootless UID/GID mapping."
+progress storage ok
 
+progress database start "Start PostgreSQL and verify health"
 log "Starting PostgreSQL and waiting for health"
 dc up -d --wait --wait-timeout 180 db
+progress database ok
 
+progress migrations start "Apply pending PostgreSQL migrations"
 log "Applying pending PostgreSQL migrations"
 dc run --rm -T --no-deps --pull never backend \
   node ./node_modules/typeorm/cli.js -d ./dist/db/typeorm.config.js migration:run
+progress migrations ok
 
 log "Starting the backend and frontend"
+progress backend start "Recreate backend and verify health"
 dc up -d --wait --wait-timeout 180 --no-deps --pull never --force-recreate backend
+progress backend ok
+
+progress frontend start "Recreate frontend and verify health"
 dc up -d --wait --wait-timeout 180 --no-deps --pull never --force-recreate frontend
+progress frontend ok
 log "Deployment completed for $environment"

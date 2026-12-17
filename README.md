@@ -5,6 +5,9 @@ backend. The non-production deployment is enabled for `sandbox` and uses
 PostgreSQL 18.7 in Compose under rootless Docker. Existing staging and
 production deployments use MongoDB on the VPS.
 
+See the [rootless sandbox VPS runbook](ROOTLESS_SANDBOX_DEPLOYMENT.md) for the
+service account, Docker setup, and LiteSpeed routing.
+
 ## Deployment model
 
 - `scripts/deploy-nonprod.sh --env sandbox` uses `docker/compose.nonprod.yml`.
@@ -180,8 +183,8 @@ Images must already exist in GHCR under the repositories configured in
 ./scripts/deploy-ghcr.sh --env prod
 ```
 
-For an environment configured for rootless PostgreSQL, deploy as
-`centvise-nonprod`:
+For sandbox, run the following from your VPS admin account. The script switches
+to `centvise-nonprod` via `sudo`:
 
 ```bash
 ./scripts/deploy-nonprod.sh --env sandbox
