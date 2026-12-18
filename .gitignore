@@ -1,4 +1,5 @@
 environments/*/*.env
 !environments/example/*.env
 !environments/nonprod-example/*.env
-
+!environments/prod-example/*.env
+/production-release.env

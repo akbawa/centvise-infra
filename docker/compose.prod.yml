@@ -1,0 +1,117 @@
+name: centvise-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  backend:
+    image: ${BACKEND_IMAGE:?Set approved BACKEND_IMAGE}
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - ../environments/prod/backend.env
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ../../data/prod/backend-files
+        target: /var/lib/centvise
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health', { signal: AbortSignal.timeout(3000) }).then(response => process.exit(response.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 60s
+    stop_grace_period: 60s
+    networks:
+      - app
+      - database
+    restart: unless-stopped
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  frontend:
+    image: ${FRONTEND_IMAGE:?Set approved FRONTEND_IMAGE}
+    environment:
+      # The React bundle calls /api on this frontend. Its Nginx container
+      # removes that gateway prefix and forwards requests over Docker's
+      # private network to the backend service.
+      BACKEND_UPSTREAM: http://backend:4000
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:${FRONTEND_HOST_PORT:?Set FRONTEND_HOST_PORT}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/ || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    networks:
+      - app
+    restart: unless-stopped
+    logging: *default-logging
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      # nginx-unprivileged renders the BACKEND_UPSTREAM template here during
+      # startup. Keep the image read-only and allow only this in-memory path.
+      - /etc/nginx/conf.d:rw,noexec,nosuid,nodev,size=1m,mode=0755,uid=101,gid=101
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  db:
+    image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE}
+    env_file:
+      - ../environments/prod/postgres.env
+    environment:
+      POSTGRES_DB: centvise
+      POSTGRES_USER: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - type: bind
+        source: ./prod-postgres-init.sql
+        target: /docker-entrypoint-initdb.d/10-centvise.sql
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - database
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "centvise"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    logging: *default-logging
+
+networks:
+  app:
+  database:
+    internal: true
+
+volumes:
+  postgres_data:

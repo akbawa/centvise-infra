@@ -2,11 +2,71 @@
 
 Docker Compose deployment configuration for the `centvise-app` frontend and
 backend. The non-production deployment is enabled for `sandbox` and uses
-PostgreSQL 18.7 in Compose under rootless Docker. Existing staging and
-production deployments use MongoDB on the VPS.
+PostgreSQL 18.7 in Compose under rootless Docker. The dedicated PostgreSQL
+production infrastructure is described below. The legacy sections document
+the earlier MongoDB deployment configuration.
 
 See the [rootless sandbox VPS runbook](ROOTLESS_SANDBOX_DEPLOYMENT.md) for the
 service account, Docker setup, and LiteSpeed routing.
+
+## Production deployment (PostgreSQL)
+
+Production uses a separate checkout of this repository at
+`/srv/centvise-prod/infra`, a separate data root at `/srv/centvise-prod/data`,
+and the dedicated `centvise-prod` rootless Docker account. The older
+MongoDB instructions later in this README document the historical deployment
+configuration and must not be used for the PostgreSQL production release.
+
+New production infrastructure:
+
+- `scripts/deploy-prod.sh` deploys the approved release as `centvise-prod`.
+- `scripts/restart-prod.sh` with `--backend`, `--frontend` or `--all` restarts existing
+  production containers, with the same operation lock and health checks.
+- `scripts/launch-prod.sh` is the source of the system launcher, installed by
+  root at `/usr/local/sbin/centvise-deploy-prod`.
+- `docker/compose.prod.yml` and `docker/prod-postgres-init.sql` define a
+  separate production PostgreSQL stack.
+- `environments/prod-example/` and `production-release.example.env` provide
+  templates. Real `environments/prod/*.env` and
+  `production-release.env` are ignored by Git.
+
+The application production workflow publishes both images with
+`prod-<commit-sha>` and `prod-latest`. Verify both digests for the approved
+commit-specific tag, and record the full digest references, source commit and
+matching release ID in root-owned `production-release.env`. The release file
+must be readable by `centvise-prod`, for example root:centvise-prod mode 0640.
+The production deployment script validates and pulls that exact digest pair.
+
+On the VPS, after rootless Docker, production secrets and mapped storage have
+been prepared, install the launcher and log directory from the production
+checkout:
+
+```bash
+cd /srv/centvise-prod/infra
+sudo install -d -o centvise-prod -g centvise-prod -m 0700 /var/log/centvise-prod
+sudo install -o root -g root -m 0755 scripts/launch-prod.sh /usr/local/sbin/centvise-deploy-prod
+```
+
+Before a release, verify the database/file backup and migration recovery plan,
+and arrange a maintenance window. The production deployment stops existing
+application containers before applying migrations. The new launcher uses an
+initial 60-minute timeout; review this against production rehearsal timings.
+
+```bash
+sudo -H -u centvise-prod -- /usr/local/sbin/centvise-deploy-prod
+sudo -H -u centvise-prod -- bash scripts/restart-prod.sh --backend
+```
+
+The first command deploys production, the second restarts the existing
+backend without pulling or recreating it. Production deployment/restart
+requires the dedicated account and the production checkout path. Keep the
+shared non-production MCP account outside production authorization.
+
+Check the configured frontend loopback port and production HTTPS
+`/api/health` after deploying. Detailed launcher logs are under
+`/var/log/centvise-prod/`. These files do not automate production backups
+or an existing-data conversion; those require the reviewed operational
+procedures described in the production deployment plan.
 
 ## Deployment model
 
@@ -228,9 +288,9 @@ The application's `build-sandbox-images.yaml` workflow builds from the
 `sandbox-<commit-sha>`. Verify both images for the chosen PostgreSQL-capable
 commit exist in GHCR before deploying sandbox.
 
-Production deployment expects the same repositories to contain a `latest`
-tag built with production frontend variables. Do not run the production
-deployment until those tags are published by a production build workflow.
+For the PostgreSQL production deployment, use the commit-specific images from
+`build-production-images.yaml` and record the approved backend/frontend digest
+pair in `production-release.env`, as described in the production section.
 
 ## Persistent files on the VPS
 
